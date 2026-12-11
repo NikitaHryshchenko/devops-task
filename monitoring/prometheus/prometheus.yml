@@ -1,0 +1,19 @@
+global:
+  scrape_interval: 5s
+  evaluation_interval: 15s
+
+scrape_configs:
+  # Flask-додаток (метрики HTTP-запитів з усіх воркерів gunicorn)
+  - job_name: web
+    static_configs:
+      - targets: ["web:5000"]
+
+  # PostgreSQL через postgres-exporter
+  - job_name: postgres
+    static_configs:
+      - targets: ["postgres-exporter:9187"]
+
+  # Сам Prometheus
+  - job_name: prometheus
+    static_configs:
+      - targets: ["localhost:9090"]

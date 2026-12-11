@@ -19,16 +19,27 @@ env:
 
 jobs:
   # ---------------------------------------------------------------------------
-  # Перевірка Bash-скрипта із Завдання 2
+  # Лінтери конфігурацій + тест Bash-скрипта із Завдання 2
   # ---------------------------------------------------------------------------
-  script-test:
-    name: Lint & test archive_logs.sh
+  lint:
+    name: Lint configs & test archive_logs.sh
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
       - name: ShellCheck
         run: shellcheck scripts/archive_logs.sh
+
+      - name: Hadolint (Dockerfile)
+        run: docker run --rm -i hadolint/hadolint:v2.12.0 < Dockerfile
+
+      - name: Validate docker-compose.yml
+        run: docker compose --profile monitoring config --quiet
+
+      - name: Validate Prometheus config
+        run: |
+          docker run --rm -v "$PWD/monitoring/prometheus:/cfg:ro" \
+            --entrypoint promtool prom/prometheus:v3.1.0 check config /cfg/prometheus.yml
 
       - name: Functional test
         run: |
@@ -53,7 +64,7 @@ jobs:
   build-test-publish:
     name: Build, test & publish image
     runs-on: ubuntu-latest
-    needs: script-test
+    needs: lint
     permissions:
       contents: read
       packages: write          # потрібно для push у GHCR через GITHUB_TOKEN
@@ -97,15 +108,48 @@ jobs:
 
           # Docker HEALTHCHECK з Dockerfile теж має бути healthy
           test "$(docker inspect -f '{{.State.Health.Status}}' "$(docker compose ps -q web)")" = healthy
+
+          # /metrics назовні закритий Nginx-ом, але доступний всередині мережі
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://localhost:8080/metrics)" = 403
+          docker compose exec -T web python -c \
+            "import urllib.request; print(urllib.request.urlopen('http://127.0.0.1:5000/metrics').read().decode())" \
+            | grep -q '^http_requests_total'
           echo "Smoke test: OK"
+
+      # Завдання 4c: моніторинг піднімається, Prometheus бачить усі targets
+      - name: Monitoring test (Prometheus + Grafana)
+        env:
+          WEB_IMAGE: ${{ env.TEST_IMAGE }}
+        run: |
+          set -euo pipefail
+          docker compose --profile monitoring up -d --no-build --wait --wait-timeout 180
+
+          for i in $(seq 1 30); do
+            TARGETS=$(curl -fsS http://localhost:9090/api/v1/targets)
+            TOTAL=$(echo "$TARGETS" | jq '.data.activeTargets | length')
+            UP=$(echo "$TARGETS" | jq '[.data.activeTargets[] | select(.health == "up")] | length')
+            echo "Prometheus targets up: $UP/$TOTAL"
+            [ "$TOTAL" -gt 0 ] && [ "$UP" -eq "$TOTAL" ] && break
+            [ "$i" -eq 30 ] && { echo "$TARGETS" | jq '.data.activeTargets[] | {job: .labels.job, health, lastError}'; exit 1; }
+            sleep 3
+          done
+
+          # Метрики додатку реально потрапили в Prometheus
+          curl -fsS http://localhost:9090/api/v1/query --data-urlencode 'query=http_requests_total' \
+            | jq -e '.data.result | length > 0'
+
+          # Grafana жива і бачить datasource + дашборд з provisioning
+          curl -fsS http://localhost:3000/api/health | jq -e '.database == "ok"'
+          curl -fsS -u admin:admin "http://localhost:3000/api/search?query=DevOps" | jq -e 'length > 0'
+          echo "Monitoring test: OK"
 
       - name: Logs on failure
         if: failure()
-        run: docker compose logs --no-color
+        run: docker compose --profile monitoring logs --no-color
 
       - name: Stop stack
         if: always()
-        run: docker compose down -v
+        run: docker compose --profile monitoring down -v
 
       # c) Публікація — лише на push у main/master (не на pull request)
       - name: Log in to GHCR

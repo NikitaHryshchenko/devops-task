@@ -3,7 +3,16 @@ import time
 from contextlib import contextmanager
 
 import psycopg2
-from flask import Flask, jsonify, request
+from flask import Flask, Response, g, jsonify, request
+from prometheus_client import (
+    CONTENT_TYPE_LATEST,
+    REGISTRY,
+    CollectorRegistry,
+    Counter,
+    Histogram,
+    generate_latest,
+    multiprocess,
+)
 
 app = Flask(__name__)
 
@@ -11,7 +20,39 @@ DATABASE_URL = os.environ.get(
     "DATABASE_URL", "postgresql://app:change_me@db:5432/appdb"
 )
 
+# --- Метрики Prometheus ------------------------------------------------------
+# Усі метрики з labels: значення створюються лише під час запитів (вже у
+# воркерах gunicorn), тому multiprocess-режим працює коректно з --preload.
+REQUESTS = Counter(
+    "http_requests_total",
+    "Кількість HTTP-запитів",
+    ["method", "endpoint", "status"],
+)
+LATENCY = Histogram(
+    "http_request_duration_seconds",
+    "Тривалість обробки HTTP-запиту",
+    ["method", "endpoint"],
+)
 
+
+@app.before_request
+def _start_timer():
+    g.start_time = time.perf_counter()
+
+
+@app.after_request
+def _record_metrics(response):
+    if request.path != "/metrics":
+        # url_rule замість path — щоб не роздувати кількість серій на 404
+        endpoint = request.url_rule.rule if request.url_rule else "unmatched"
+        LATENCY.labels(request.method, endpoint).observe(
+            time.perf_counter() - g.get("start_time", time.perf_counter())
+        )
+        REQUESTS.labels(request.method, endpoint, str(response.status_code)).inc()
+    return response
+
+
+# --- База даних --------------------------------------------------------------
 def get_conn():
     return psycopg2.connect(DATABASE_URL, connect_timeout=3)
 
@@ -50,6 +91,7 @@ def init_db(retries: int = 15, delay: int = 2) -> None:
     raise RuntimeError("Could not connect to the database")
 
 
+# --- Маршрути ----------------------------------------------------------------
 @app.get("/")
 def index():
     with db() as cur:
@@ -72,7 +114,19 @@ def health():
         return jsonify(status="error", detail=str(exc)), 503
 
 
-# Викликається один раз: gunicorn запускається з --preload
+@app.get("/metrics")
+def metrics():
+    """Метрики для Prometheus (через Nginx назовні не віддаються)."""
+    if os.environ.get("PROMETHEUS_MULTIPROC_DIR"):
+        # gunicorn має кілька воркерів — збираємо метрики з усіх процесів
+        registry = CollectorRegistry()
+        multiprocess.MultiProcessCollector(registry)
+    else:
+        registry = REGISTRY
+    return Response(generate_latest(registry), mimetype=CONTENT_TYPE_LATEST)
+
+
+# Викликається один раз у master-процесі (gunicorn з preload_app = True)
 init_db()
 
 if __name__ == "__main__":

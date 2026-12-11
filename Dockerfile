@@ -23,7 +23,8 @@ FROM python:3.12-slim AS runtime
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
-    PATH="/opt/venv/bin:$PATH"
+    PATH="/opt/venv/bin:$PATH" \
+    PROMETHEUS_MULTIPROC_DIR=/tmp/prometheus_multiproc
 
 # Запуск не від root
 RUN groupadd --system app && useradd --system --gid app --no-create-home app
@@ -38,4 +39,5 @@ EXPOSE 5000
 HEALTHCHECK --interval=15s --timeout=3s --start-period=15s --retries=3 \
   CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:5000/health', timeout=2)"
 
-CMD ["gunicorn", "--bind", "0.0.0.0:5000", "--workers", "2", "--preload", "app:app"]
+# Налаштування (bind, workers, preload, метрики) — у gunicorn.conf.py
+CMD ["gunicorn", "--config", "gunicorn.conf.py", "app:app"]
