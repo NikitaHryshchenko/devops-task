@@ -1,0 +1,29 @@
+# VCS / CI
+.git
+.gitignore
+.github/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+
+# Секрети та локальні налаштування
+.env
+
+# Файли, які не потрібні всередині образу
+docker-compose*.yml
+Dockerfile
+.dockerignore
+nginx/
+scripts/
+README.md
+*.md
+*.zip
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store

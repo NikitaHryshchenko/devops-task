@@ -1,0 +1,136 @@
+name: CI/CD
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+  workflow_dispatch:
+
+# Якщо в гілку прилетів новий push — попередній запуск скасовується
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ${{ github.repository }}   # ghcr.io/<owner>/<repo>
+  TEST_IMAGE: devops-task-web:ci
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # Перевірка Bash-скрипта із Завдання 2
+  # ---------------------------------------------------------------------------
+  script-test:
+    name: Lint & test archive_logs.sh
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: ShellCheck
+        run: shellcheck scripts/archive_logs.sh
+
+      - name: Functional test
+        run: |
+          set -euo pipefail
+          T=$(mktemp -d)
+          mkdir -p "$T/sub"
+          touch -d '10 days ago' "$T/old.log" "$T/sub/old file.log"
+          touch "$T/new.log"
+
+          ./scripts/archive_logs.sh "$T"
+
+          ARCHIVE=$(ls "$T"/logs_*.tar.gz)
+          test "$(tar -tzf "$ARCHIVE" | wc -l)" -eq 2      # 2 старі файли в архіві
+          test ! -e "$T/old.log"                           # оригінали видалені
+          test ! -e "$T/sub/old file.log"
+          test -e "$T/new.log"                             # свіжий файл не чіпали
+          echo "archive_logs.sh: OK"
+
+  # ---------------------------------------------------------------------------
+  # a) збірка -> b) тест -> c) публікація
+  # ---------------------------------------------------------------------------
+  build-test-publish:
+    name: Build, test & publish image
+    runs-on: ubuntu-latest
+    needs: script-test
+    permissions:
+      contents: read
+      packages: write          # потрібно для push у GHCR через GITHUB_TOKEN
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-buildx-action@v3
+
+      # a) Збірка образу (завантажується в локальний Docker для тесту)
+      - name: Build image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          load: true
+          tags: ${{ env.TEST_IMAGE }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      # b) Тест: піднімаємо весь стек (web + db + nginx) з щойно зібраним образом
+      - name: Start stack
+        env:
+          WEB_IMAGE: ${{ env.TEST_IMAGE }}
+        run: |
+          cp .env.example .env
+          # --wait чекає, поки контейнери з healthcheck стануть healthy
+          docker compose up -d --no-build --wait --wait-timeout 120
+
+      - name: Smoke test via Nginx (port 8080)
+        run: |
+          set -euo pipefail
+          # /health повертає {"status":"ok"} лише коли є зв'язок з БД
+          curl -fsS --retry 10 --retry-delay 2 --retry-all-errors \
+               http://localhost:8080/health | tee health.json
+          jq -e '.status == "ok"' health.json
+
+          # Лічильник у PostgreSQL має зростати між запитами
+          V1=$(curl -fsS http://localhost:8080/ | jq '.visits')
+          V2=$(curl -fsS http://localhost:8080/ | jq '.visits')
+          echo "visits: $V1 -> $V2"
+          test "$V2" -gt "$V1"
+
+          # Docker HEALTHCHECK з Dockerfile теж має бути healthy
+          test "$(docker inspect -f '{{.State.Health.Status}}' "$(docker compose ps -q web)")" = healthy
+          echo "Smoke test: OK"
+
+      - name: Logs on failure
+        if: failure()
+        run: docker compose logs --no-color
+
+      - name: Stop stack
+        if: always()
+        run: docker compose down -v
+
+      # c) Публікація — лише на push у main/master (не на pull request)
+      - name: Log in to GHCR
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Image tags
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          tags: |
+            type=raw,value=latest,enable={{is_default_branch}}
+            type=sha,format=short
+
+      - name: Push image
+        if: github.event_name != 'pull_request'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha   # шари вже в кеші — повторної збірки фактично немає

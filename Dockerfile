@@ -1,0 +1,41 @@
+# syntax=docker/dockerfile:1
+
+############################
+# Stage 1: builder — ставимо залежності у віртуальне оточення
+############################
+FROM python:3.12-slim AS builder
+
+ENV PIP_NO_CACHE_DIR=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1
+
+RUN python -m venv /opt/venv
+ENV PATH="/opt/venv/bin:$PATH"
+
+WORKDIR /build
+# Спочатку лише requirements — кешування шару, поки залежності не змінились
+COPY app/requirements.txt .
+RUN pip install -r requirements.txt
+
+############################
+# Stage 2: runtime — мінімальний фінальний образ
+############################
+FROM python:3.12-slim AS runtime
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PATH="/opt/venv/bin:$PATH"
+
+# Запуск не від root
+RUN groupadd --system app && useradd --system --gid app --no-create-home app
+
+WORKDIR /app
+COPY --from=builder /opt/venv /opt/venv
+COPY app/ .
+
+USER app
+EXPOSE 5000
+
+HEALTHCHECK --interval=15s --timeout=3s --start-period=15s --retries=3 \
+  CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:5000/health', timeout=2)"
+
+CMD ["gunicorn", "--bind", "0.0.0.0:5000", "--workers", "2", "--preload", "app:app"]
