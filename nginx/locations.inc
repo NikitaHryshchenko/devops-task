@@ -17,7 +17,11 @@ location = /metrics {
 }
 
 location / {
-    proxy_pass http://web:5000;
+    # Docker DNS (127.0.0.11) + змінна: без цього Nginx кешує IP web на старті
+    # і після перезапуску контейнера (наприклад, autoheal-ом) віддає 502.
+    resolver 127.0.0.11 valid=5s ipv6=off;
+    set $upstream http://web:5000;
+    proxy_pass $upstream;
     proxy_set_header Host              $host;
     proxy_set_header X-Real-IP         $remote_addr;
     proxy_set_header X-Forwarded-For   $proxy_add_x_forwarded_for;
