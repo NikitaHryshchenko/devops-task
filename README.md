@@ -17,11 +17,33 @@ Flask-додаток із PostgreSQL за Nginx (HTTP і HTTPS), повніст�
 
 ## Швидкий старт
 
-**Потрібно:** Docker з Compose v2.17+ (Docker Desktop на Windows/macOS), Git. `make` — необов'язково (на Windows: `winget install ezwinports.make`).
+**Потрібно:** Docker з Compose v2.17+ (Docker Desktop на Windows/macOS). Git і `make` — необов'язково (проєкт можна завантажити архівом без Git; `make` на Windows: `winget install ezwinports.make`).
+
+### 1. Завантажити проєкт
+
+**Варіант А — без Git (найшвидше, архівом):**
+- **Браузер:** [завантажити ZIP-архів](https://github.com/NikitaHryshchenko/devops-task/archive/refs/heads/main.zip) (або на GitHub **Code → Download ZIP**), розпакувати й перейти в теку `devops-task-main`.
+- **Linux / macOS (`curl`):**
+  ```bash
+  curl -fsSL https://github.com/NikitaHryshchenko/devops-task/archive/refs/heads/main.tar.gz | tar -xz
+  cd devops-task-main
+  ```
+- **Windows (PowerShell):**
+  ```powershell
+  Invoke-WebRequest -Uri https://github.com/NikitaHryshchenko/devops-task/archive/refs/heads/main.zip -OutFile devops-task.zip
+  Expand-Archive devops-task.zip -DestinationPath .
+  cd devops-task-main
+  ```
+
+**Варіант Б — через Git (поверхневе клонування без історії або повне):**
+```bash
+git clone --depth 1 https://github.com/NikitaHryshchenko/devops-task.git
+cd devops-task
+```
+
+### 2. Налаштувати `.env` і запустити
 
 ```bash
-git clone https://github.com/NikitaHryshchenko/devops-task.git
-cd devops-task
 cp .env.example .env                    # ОБОВ'ЯЗКОВО; потім змініть паролі в .env
 docker compose up -d --build --wait     # або: make up
 ```
