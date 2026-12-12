@@ -1,0 +1,12 @@
+# Єдині переноси рядків: shell-скрипти й конфіги завжди з LF
+# (інакше на Windows скрипти ламаються в Docker/CI: "bad interpreter: ^M")
+* text=auto
+*.sh text eol=lf
+Makefile text eol=lf
+Dockerfile text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.conf text eol=lf
+*.inc text eol=lf
+*.py text eol=lf
+*.sql text eol=lf

@@ -14,6 +14,8 @@ from prometheus_client import (
     multiprocess,
 )
 
+from migrate import apply_migrations
+
 app = Flask(__name__)
 
 DATABASE_URL = os.environ.get(
@@ -70,19 +72,16 @@ def db():
 
 
 def init_db(retries: int = 15, delay: int = 2) -> None:
-    """Створює таблицю; чекає, поки БД стане доступною."""
+    """Застосовує міграції; чекає, поки БД стане доступною."""
     for attempt in range(1, retries + 1):
         try:
-            with db() as cur:
-                cur.execute(
-                    """
-                    CREATE TABLE IF NOT EXISTS visits (
-                        id         SERIAL PRIMARY KEY,
-                        visited_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-                        user_agent TEXT
-                    )
-                    """
-                )
+            conn = get_conn()
+            try:
+                applied = apply_migrations(conn)
+            finally:
+                conn.close()
+            if applied:
+                print(f"Applied migrations: {', '.join(applied)}", flush=True)
             print("Database is ready", flush=True)
             return
         except psycopg2.OperationalError as exc:
@@ -126,8 +125,10 @@ def metrics():
     return Response(generate_latest(registry), mimetype=CONTENT_TYPE_LATEST)
 
 
-# Викликається один раз у master-процесі (gunicorn з preload_app = True)
-init_db()
+# Викликається один раз у master-процесі (gunicorn з preload_app = True).
+# У unit-тестах (SKIP_DB_INIT=1) бази немає, тому міграції пропускаються.
+if os.environ.get("SKIP_DB_INIT") != "1":
+    init_db()
 
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=5000)

@@ -2,16 +2,16 @@
 
 [![CI/CD](https://github.com/NikitaHryshchenko/devops-task/actions/workflows/ci.yml/badge.svg)](https://github.com/NikitaHryshchenko/devops-task/actions/workflows/ci.yml)
 
-Flask-додаток із PostgreSQL за Nginx, повністю в Docker. До нього додано скрипт архівування логів, CI/CD у GitHub Actions з публікацією образу в GitHub Container Registry, а також Makefile і моніторинг (Prometheus + Grafana).
+Flask-додаток із PostgreSQL за Nginx (HTTP і HTTPS), повністю в Docker. До нього додано скрипти архівування логів і бекапів БД, CI/CD у GitHub Actions з публікацією образу в GitHub Container Registry, Makefile та моніторинг (Prometheus + Alertmanager + Grafana).
 
 Опублікований образ: `ghcr.io/nikitahryshchenko/devops-task:latest`
 
 | Завдання | Що зроблено | Де |
 |---|---|---|
 | 1. Docker | multi-stage Dockerfile, compose (web + PostgreSQL + Nginx), `.dockerignore`, порт 8080 | `Dockerfile`, `docker-compose.yml`, `nginx/` |
-| 2. Автоматизація | Bash-скрипт архівування `.log` старших за 7 днів | `scripts/archive_logs.sh` |
-| 3. CI/CD | збірка → тест → публікація в GHCR | `.github/workflows/ci.yml` |
-| 4. Додатково | **a)** healthcheck + restart, **b)** Makefile, **c)** Prometheus + Grafana | див. розділ «Завдання 4» |
+| 2. Автоматизація | Bash-скрипт архівування `.log` (параметри `-d`, `-n`) + скрипти бекапу/відновлення БД | `scripts/` |
+| 3. CI/CD | лінтери → тести → збірка → сканування → smoke-тести → публікація в GHCR | `.github/workflows/ci.yml` |
+| 4. Додатково | **a)** healthcheck + restart + autoheal, **b)** Makefile, **c)** Prometheus + Alertmanager + Grafana | розділ «Завдання 4» |
 
 ---
 
@@ -22,16 +22,20 @@ Flask-додаток із PostgreSQL за Nginx, повністю в Docker. Д�
 ```bash
 git clone https://github.com/NikitaHryshchenko/devops-task.git
 cd devops-task
-cp .env.example .env              # необов'язково: є значення за замовчуванням
+cp .env.example .env                    # ОБОВ'ЯЗКОВО; потім змініть паролі в .env
 docker compose up -d --build --wait     # або: make up
 ```
+
+Без `.env` compose не стартує і підкаже, що саме задати: паролів «за замовчуванням» немає. Для пароля використовуйте літери й цифри, наприклад `openssl rand -hex 16`.
 
 | Адреса | Що там |
 |---|---|
 | http://localhost:8080 | додаток (кожен запит збільшує лічильник у PostgreSQL) |
+| https://localhost:8443 | той самий додаток по HTTPS (самопідписаний сертифікат, браузер попередить) |
 | http://localhost:8080/health | стан додатку і зв'язку з БД |
 | http://localhost:9090 | Prometheus (лише з `make monitoring`) |
-| http://localhost:3000 | Grafana, логін `admin` / `admin` (лише з `make monitoring`) |
+| http://localhost:9093 | Alertmanager (лише з `make monitoring`) |
+| http://localhost:3000 | Grafana, логін і пароль із `.env` (лише з `make monitoring`) |
 
 Запуск уже опублікованого образу замість локальної збірки:
 ```bash
@@ -46,39 +50,50 @@ WEB_IMAGE=ghcr.io/nikitahryshchenko/devops-task:latest docker compose up -d --no
 
 ```
 .
-├── .github/workflows/ci.yml        # CI/CD пайплайн (Завдання 3)
+├── .github/
+│   ├── workflows/ci.yml            # CI/CD пайплайн (Завдання 3)
+│   └── dependabot.yml              # автооновлення залежностей
 ├── app/
 │   ├── app.py                      # Flask: /, /health, /metrics
+│   ├── migrate.py                  # раннер SQL-міграцій
+│   ├── migrations/                 # 001_*.sql, 002_*.sql
 │   ├── gunicorn.conf.py            # конфіг gunicorn (воркери, preload, метрики)
 │   └── requirements.txt
+├── tests/                          # pytest: unit + інтеграційні (з PostgreSQL)
 ├── monitoring/                     # Завдання 4c
-│   ├── prometheus/prometheus.yml   # що і як часто збирати
-│   └── grafana/
-│       ├── provisioning/           # datasource і провайдер дашбордів
-│       └── dashboards/app.json     # готовий дашборд
-├── nginx/nginx.conf                # reverse proxy, закриває /metrics назовні
-├── scripts/archive_logs.sh         # Завдання 2
-├── Dockerfile                      # multi-stage (builder -> runtime), non-root, HEALTHCHECK
-├── docker-compose.yml              # db + web + nginx; профіль monitoring
+│   ├── prometheus/                 # prometheus.yml, alerts.yml, alerts_test.yml
+│   ├── alertmanager/alertmanager.yml
+│   └── grafana/                    # provisioning + dashboards/app.json
+├── nginx/
+│   ├── nginx.conf                  # сервери HTTP (80) і HTTPS (443)
+│   ├── locations.inc               # спільні location-и та заголовки безпеки
+│   └── 10-self-signed-cert.sh      # генерує сертифікат при першому старті
+├── scripts/
+│   ├── archive_logs.sh             # Завдання 2: архівування старих логів
+│   ├── backup_db.sh                # бекап PostgreSQL з ротацією
+│   └── restore_db.sh               # відновлення з бекапу
+├── Dockerfile                      # builder -> test -> runtime, non-root, HEALTHCHECK
+├── docker-compose.yml              # db + web + nginx + autoheal; профіль monitoring
 ├── Makefile                        # Завдання 4b
-├── .dockerignore
-├── .env.example
+├── pyproject.toml                  # налаштування pytest і ruff
+├── requirements-dev.txt            # pytest, ruff
+├── .env.example  .dockerignore  .gitignore  .gitattributes  .editorconfig
 └── README.md
 ```
 
 ### Як влаштовано
 
 ```
-браузер ──:8080──> nginx ──> web (gunicorn, Flask) ──> db (PostgreSQL)
-                                  ▲                       ▲
-              prometheus ─────────┘   postgres-exporter ──┘
-                  ▲
-               grafana :3000
+браузер ─:8080 (HTTP) / :8443 (HTTPS)─> nginx ──> web (gunicorn, Flask) ──> db (PostgreSQL)
+                                                        ▲                       ▲
+                          prometheus ───────────────────┘   postgres-exporter ──┘
+                           │    └──> alertmanager
+                        grafana :3000                       autoheal ──(Docker API)──> перезапуск unhealthy
 ```
 
-* Назовні опубліковано лише Nginx (8080) і, з профілем `monitoring`, Prometheus (9090) та Grafana (3000). `web` і `db` доступні тільки всередині мережі `backend`.
-* Контейнер `web` працює від непривілейованого користувача. Залежності ставляться в окремому stage, тому у фінальному образі немає pip-кешу та інструментів збірки.
+* Назовні опубліковано лише Nginx (8080, 8443) і, з профілем `monitoring`, Prometheus, Alertmanager та Grafana. `web` і `db` доступні тільки всередині мережі `backend`.
 * Сервіси стартують у правильному порядку: `depends_on` з `condition: service_healthy` (db → web → nginx).
+* Образ має три stage: `builder` (залежності), `test` (ruff + pytest, лише для перевірки) і `runtime` (фінальний, мінімальний).
 
 ---
 
@@ -89,24 +104,31 @@ WEB_IMAGE=ghcr.io/nikitahryshchenko/devops-task:latest docker compose up -d --no
 | `make` | — | довідка по командах |
 | `make build` | `docker compose build` | зібрати образ |
 | `make up` | `docker compose up -d --build --wait` | запустити стек і дочекатися healthy |
-| `make monitoring` | `docker compose --profile monitoring up -d --build --wait` | стек + Prometheus + Grafana |
+| `make monitoring` | `docker compose --profile monitoring up -d --build --wait` | стек + Prometheus + Alertmanager + Grafana |
 | `make down` | `docker compose --profile monitoring down` | зупинити (дані зберігаються) |
 | `make restart` | — | `down` + `up` |
 | `make ps` | `docker compose --profile monitoring ps` | статуси і healthcheck |
 | `make logs` / `make logs s=web` | `docker compose logs -f web` | логи всіх / одного сервісу |
 | `make shell` | `docker compose exec web sh` | shell у контейнері |
-| `make test` | `curl localhost:8080/health` | smoke-тест запущеного стеку |
-| `make lint` | — | shellcheck + hadolint + перевірка compose (через Docker) |
+| `make smoke` | `curl localhost:8080/health` | швидка перевірка запущеного стеку |
+| `make test` | `docker build --target test .` | ruff + pytest у Docker-образі |
+| `make lint` | — | shellcheck, hadolint, promtool, перевірка compose (через Docker) |
+| `make backup` | `./scripts/backup_db.sh` | резервна копія БД у `./backups` |
+| `make restore f=<файл>` | `./scripts/restore_db.sh <файл>` | відновити БД з бекапу |
 | `make clean` | `docker compose --profile monitoring down -v` | видалити контейнери, volumes і локальний образ |
 
 ---
 
-## Завдання 2. Архівування старих логів
+## Завдання 2. Скрипти
 
-Скрипт `scripts/archive_logs.sh` рекурсивно шукає у вказаній директорії всі `*.log`, старші за 7 днів, і пакує їх у `logs_YYYY-MM-DD.tar.gz` у тій самій директорії. Потім перевіряє архів (`gzip -t` і кількість файлів) і **лише після цього** видаляє оригінали. Усі дії пишуться в лог із часовою міткою.
+### Архівування старих логів
+
+`scripts/archive_logs.sh` рекурсивно шукає у вказаній директорії всі `*.log`, старші за 7 днів, і пакує їх у `logs_YYYY-MM-DD.tar.gz` у тій самій директорії. Потім перевіряє архів (`gzip -t` і кількість файлів) і **лише після цього** видаляє оригінали. Усі дії пишуться в лог із часовою міткою.
 
 ```bash
-./scripts/archive_logs.sh /path/to/logs
+./scripts/archive_logs.sh [-d ДНІ] [-n] <директорія>
+#   -d ДНІ  поріг віку (за замовчуванням 7)
+#   -n      сухий запуск: показати, що буде заархівовано, нічого не змінюючи
 ```
 
 Швидкий тест:
@@ -114,8 +136,9 @@ WEB_IMAGE=ghcr.io/nikitahryshchenko/devops-task:latest docker compose up -d --no
 mkdir -p /tmp/logtest/sub
 touch -d '10 days ago' /tmp/logtest/old.log "/tmp/logtest/sub/old file.log"
 touch /tmp/logtest/new.log
-./scripts/archive_logs.sh /tmp/logtest
-ls /tmp/logtest            # залишились new.log та logs_<дата>.tar.gz
+./scripts/archive_logs.sh -n /tmp/logtest     # сухий запуск
+./scripts/archive_logs.sh /tmp/logtest        # справжній запуск
+ls /tmp/logtest                               # залишились new.log та logs_<дата>.tar.gz
 ```
 
 Щоденний запуск через cron (о 03:00):
@@ -123,9 +146,7 @@ ls /tmp/logtest            # залишились new.log та logs_<дата>.t
 0 3 * * * /opt/devops-task/scripts/archive_logs.sh /var/log/myapp >> /var/log/archive_logs.log 2>&1
 ```
 
-Коди виходу:
-
-| Код | Значення |
+| Код виходу | Значення |
 |---|---|
 | `0` | успіх або нічого архівувати |
 | `1` | невірні аргументи |
@@ -134,35 +155,53 @@ ls /tmp/logtest            # залишились new.log та logs_<дата>.t
 | `4` | помилка архівування (оригінали не видаляються) |
 | `5` | частину файлів не вдалося видалити |
 
+### Бекап і відновлення БД
+
+```bash
+./scripts/backup_db.sh [директорія]      # за замовчуванням ./backups; KEEP=7 — скільки копій зберігати
+./scripts/restore_db.sh [-y] <файл.sql.gz>
+```
+
+Бекап — це `pg_dump` із контейнера `db`, стиснутий gzip. Скрипт перевіряє, що архів цілий і не порожній, і видаляє найстаріші копії понад `KEEP`. Відновлення замінює поточні дані вмістом бекапу і перед цим питає підтвердження (`-y` — без питання). Cron: `0 2 * * * cd /opt/devops-task && ./scripts/backup_db.sh >> /var/log/backup_db.log 2>&1`.
+
 ---
 
 ## Завдання 3. CI/CD (GitHub Actions + GHCR)
 
-Файл пайплайну — `.github/workflows/ci.yml`. Він запускається на push у `main`/`master`, на pull request (без публікації) і вручну (`workflow_dispatch`).
+Файл пайплайну — `.github/workflows/ci.yml`. Він запускається на push у `main`/`master`, на git-теги `v*`, на pull request (без публікації) і вручну (`workflow_dispatch`).
 
-| Job | Кроки |
+| Job | Що робить |
 |---|---|
-| `lint` | ShellCheck скрипта, Hadolint Dockerfile, валідація `docker-compose.yml` і `prometheus.yml` (promtool), функціональний тест `archive_logs.sh` |
-| `build-test-publish` | **a)** збірка образу → **b)** тести → **c)** публікація в GHCR. Запускається лише після успішного `lint` |
+| `lint` | ShellCheck усіх скриптів, Hadolint Dockerfile, валідація `docker-compose.yml`, `prometheus.yml`, `alertmanager.yml`, unit-тести правил алертів (`promtool test rules`), функціональний тест `archive_logs.sh` |
+| `test` | ruff + pytest: unit-тести і інтеграційні з реальним PostgreSQL (service container), ті самі тести всередині Docker-образу (`--target test`) |
+| `build-test-publish` | **a)** збірка образу → сканування Trivy → **b)** тести стеку → **c)** публікація в GHCR. Запускається лише після успішних `lint` і `test` |
 
-**Збірка.** `docker/build-push-action` з кешем шарів у GitHub Actions cache.
-
-**Тести.** Зібраний образ підставляється в compose через змінну `WEB_IMAGE`, і піднімається весь стек. Перевіряється таке:
-- `/health` через Nginx повертає `{"status":"ok"}`;
+**Тести стеку** (образ підставляється в compose через `WEB_IMAGE`, паролі в CI генеруються випадково):
+- `/health` через Nginx повертає `{"status":"ok"}`, те саме по HTTPS (8443) із заголовком HSTS;
 - лічильник `visits` зростає між двома запитами, тобто запис у БД працює;
-- Docker HEALTHCHECK контейнера `web` має статус `healthy`;
+- `web` і `nginx` мають статус `healthy`, `autoheal` запущений;
 - `/metrics` закритий назовні (403), але працює всередині мережі;
-- профіль `monitoring` піднімається, у Prometheus усі targets у стані `up`, метрики додатку збираються, Grafana бачить дашборд.
+- **бекап і відновлення:** після `restore` лічильник повертається до стану бекапу;
+- **моніторинг:** усі targets у Prometheus `up`, 4 правила алертів завантажені, Alertmanager і Grafana живі, дашборд на місці;
+- **autoheal:** зупиняємо БД → `web` стає `unhealthy` → autoheal перезапускає контейнер.
 
 Якщо тест падає, у лог виводяться логи всіх контейнерів, а образ не публікується.
 
-**Публікація.** Відбувається лише на push, не на PR. Логін у `ghcr.io` виконується вбудованим `GITHUB_TOKEN` з `permissions: packages: write`, тож окремі секрети не потрібні. Теги:
-- `latest` — для гілки за замовчуванням;
-- `sha-<короткий_sha>` — для кожного коміту.
+**Сканування Trivy** працює у режимі «лише звіт» (не блокує пайплайн), бо у базових образах часто є вразливості без виправлення. Щоб блокувати збірку, змініть `exit-code` на `"1"`.
+
+**Публікація.** Відбувається лише на push (гілка або тег), не на PR. Логін у `ghcr.io` використовує секрет `GHCR_TOKEN` (персональний токен зі scope `write:packages`), а якщо його немає, то вбудований `GITHUB_TOKEN`. Теги образу:
+
+| Подія | Теги |
+|---|---|
+| push у `main` | `latest`, `sha-<коміт>` |
+| git tag `v1.2.3` | `1.2.3`, `1.2`, `sha-<коміт>` |
 
 ```bash
+git tag v1.0.0 && git push origin v1.0.0     # випустити версію
 docker pull ghcr.io/nikitahryshchenko/devops-task:latest
 ```
+
+Dependabot щотижня відкриває PR з оновленнями GitHub Actions, Python-залежностей і базових Docker-образів.
 
 ---
 
@@ -172,41 +211,34 @@ docker pull ghcr.io/nikitahryshchenko/devops-task:latest
 
 | Сервіс | Healthcheck | Restart |
 |---|---|---|
-| `db` | `pg_isready` | `unless-stopped` |
-| `web` | `HEALTHCHECK` у Dockerfile → `GET /health` (перевіряє і з'єднання з БД) | `unless-stopped` |
-| `nginx` | `GET /nginx-health` | `unless-stopped` |
-| `prometheus` | `GET /-/healthy` | `unless-stopped` |
-| `grafana` | `GET /api/health` | `unless-stopped` |
+| `db` | `pg_isready` | `unless-stopped` + autoheal |
+| `web` | `HEALTHCHECK` у Dockerfile → `GET /health` (перевіряє і з'єднання з БД) | `unless-stopped` + autoheal |
+| `nginx` | `GET /nginx-health` | `unless-stopped` + autoheal |
+| `prometheus`, `alertmanager`, `grafana` | `/-/healthy`, `/-/healthy`, `/api/health` | `unless-stopped` |
 
-Статуси видно в `make ps` (`healthy` / `unhealthy`). Перевірка автоматичного рестарту (саме через завершення процесу: `docker compose stop`/`kill` не підходять, бо вручну зупинені контейнери Docker не перезапускає):
+`restart: unless-stopped` перезапускає контейнер лише тоді, коли процес завершився. Якщо контейнер живий, але `unhealthy`, його перезапускає сервіс **`autoheal`** (контейнери з міткою `autoheal=true`). Перевірка:
 ```bash
-docker compose exec web sh -c "kill 1"   # завершуємо головний процес (gunicorn)
-docker compose ps                         # через кілька секунд web знову Up (health: starting -> healthy)
+docker compose exec web sh -c "kill 1"   # завершуємо головний процес -> перезапустить restart policy
+docker compose stop db                   # /health стає 503 -> web unhealthy -> перезапустить autoheal
+docker compose logs autoheal             # видно, що саме перезапущено
+docker compose start db
 ```
+(`docker compose stop`/`kill` для самого контейнера не підходять як тест: вручну зупинені контейнери Docker не перезапускає.)
 
 ### b) Makefile
 
-Див. розділ [Команди](#команди). Усі цілі — тонкі обгортки над `docker compose`, тож кожну можна виконати і без `make`.
+Див. розділ [Команди](#команди). Усі цілі — тонкі обгортки над `docker compose` і скриптами, тож кожну можна виконати і без `make`.
 
-### c) Моніторинг: Prometheus + Grafana
+### c) Моніторинг: Prometheus + Alertmanager + Grafana
 
 ```bash
 make monitoring        # або: docker compose --profile monitoring up -d --build --wait
 ```
 
-* **Метрики додатку.** `app.py` віддає `/metrics` через `prometheus_client`:
-  - `http_requests_total{method, endpoint, status}`;
-  - `http_request_duration_seconds` (гістограма).
-
-  Gunicorn працює з кількома воркерами, тому використовується multiprocess-режим (`PROMETHEUS_MULTIPROC_DIR`): Prometheus бачить суму з усіх процесів, а не дані випадкового воркера.
-* **Метрики БД** збирає `postgres-exporter`: `pg_up`, кількість з'єднань та інше.
-* **Grafana** налаштовується автоматично через provisioning. Datasource і дашборд **«DevOps task — Flask + PostgreSQL»** з'являються одразу. На дашборді:
-  - статус додатку і БД;
-  - кількість запитів;
-  - RPS за endpoint;
-  - час відповіді p50/p95;
-  - відповіді за HTTP-статусом;
-  - з'єднання з PostgreSQL.
+* **Метрики додатку.** `app.py` віддає `/metrics` через `prometheus_client`: `http_requests_total{method, endpoint, status}` і гістограма `http_request_duration_seconds`. Gunicorn працює з кількома воркерами, тому використовується multiprocess-режим: Prometheus бачить суму з усіх процесів. Невідомі URL потрапляють в один label `unmatched`, щоб не роздувати кількість серій.
+* **Метрики БД** збирає `postgres-exporter` (`pg_up`, кількість з'єднань тощо).
+* **Алерти** (`monitoring/prometheus/alerts.yml`): `WebDown`, `PostgresDown`, `HighErrorRate` (5xx > 5%), `HighLatencyP95` (> 1 с). Для правил є unit-тести (`alerts_test.yml`), які CI запускає через `promtool test rules`. Alertmanager групує алерти й показує їх у UI; щоб отримувати сповіщення, додайте receiver у `alertmanager.yml` (приклад із webhook там закоментований).
+* **Grafana** налаштовується автоматично через provisioning. Datasource і дашборд **«DevOps task — Flask + PostgreSQL»** з'являються одразу: статус додатку і БД, запити, RPS за endpoint, p50/p95, відповіді за статусом, з'єднання з PostgreSQL.
 * Моніторинг винесено в compose-профіль `monitoring`, тому звичайний `docker compose up` його не запускає.
 
 Щоб побачити графіки, згенеруйте трохи трафіку:
@@ -216,14 +248,27 @@ for i in $(seq 1 200); do curl -s localhost:8080/ > /dev/null; done
 
 ---
 
+## Безпека, надійність і тести
+
+* **Секрети.** Паролі лише в `.env` (він у `.gitignore`), значень за замовчуванням немає, compose без них не стартує. У CI паролі генеруються випадково для кожного запуску.
+* **HTTPS.** Nginx слухає 443 із самопідписаним сертифікатом, який створюється при першому старті й зберігається у volume `certs`. Додаток на 8080 лишається доступним по HTTP, як вимагає завдання. Додано заголовки `X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`, HSTS (лише на HTTPS), `server_tokens off`.
+* **Посилений контейнер `web`:** не root, `read_only` файлова система з `tmpfs` для `/tmp`, `cap_drop: ALL`, `no-new-privileges`.
+* **Міграції БД.** Схема змінюється SQL-файлами в `app/migrations/`: застосовані версії записуються в `schema_migrations`, advisory lock захищає від одночасної міграції кількома процесами. Нову зміну схеми додавайте новим файлом `003_*.sql`.
+* **Тести.** `pytest` перевіряє маршрути, метрики, раннер міграцій (unit, без БД) і справжні міграції на PostgreSQL (якщо задано `TEST_DATABASE_URL`). Локально: `make test` (в Docker) або
+  ```bash
+  pip install -r requirements-dev.txt && ruff check . && pytest -q
+  ```
+
+---
+
 ## Відомі обмеження і що можна покращити
 
-* **Restart не реагує на `unhealthy`.** `restart: unless-stopped` перезапускає контейнер лише тоді, коли процес завершився. Якщо контейнер живий, але `unhealthy`, Docker Compose його не перезапустить. У продакшені це роблять оркестратор (Kubernetes liveness probe, Docker Swarm) або сайдкар на кшталт `autoheal`.
-* **Секрети.** Паролі передаються через `.env` і мають слабкі значення за замовчуванням (`change_me`, `admin`). Краще використовувати Docker secrets, Vault або секрети CI і не мати дефолтних паролів.
-* **Немає HTTPS.** Nginx слухає лише HTTP. Для реального деплою потрібен TLS (Let's Encrypt / certbot або Traefik).
-* **БД.** Немає бекапів volume `pgdata`. Схема створюється в коді (`CREATE TABLE IF NOT EXISTS`); краще перейти на міграції (Alembic).
-* **Тести.** Є лише smoke- та інтеграційні перевірки в CI. Варто додати unit-тести (pytest) і сканування образу на вразливості (Trivy).
-* **Версіонування.** Образ отримує теги `latest` і `sha-…`. Для релізів варто додати semver-теги з git tag. Деплою на сервер (CD) поки немає, лише публікація образу.
-* **Моніторинг мінімальний.** Немає Alertmanager і правил алертів. Prometheus зберігає дані 7 днів. Логи не централізовані (можна додати Loki).
-* **Скрипт логів.** Працює з GNU `find` і `tar`, тобто на Linux. Поріг у 7 днів зашитий у скрипт (можна винести в параметр). Архів створюється поруч із логами.
-* **Windows.** `make` не встановлений за замовчуванням, а Bash-скрипт запускається через Git Bash або WSL.
+* **Немає автоматичного деплою (CD).** Пайплайн збирає, тестує й публікує образ, але не розгортає його на сервері. Наступний крок: job з SSH/`docker compose pull && up -d` на VPS або Kubernetes.
+* **Самопідписаний сертифікат.** Для публічного домену потрібен справжній сертифікат (Let's Encrypt / certbot або Traefik): замініть `tls.crt` і `tls.key` у volume `certs`.
+* **Секрети в `.env`.** Це простіше за Docker secrets/Vault, але менш безпечно; для продакшену варто перейти на менеджер секретів. Пароль має бути без спецсимволів, бо потрапляє в URL підключення до БД.
+* **autoheal має доступ до Docker API** (`/var/run/docker.sock`), тобто фактично до всього хоста. Використовуйте його лише на довірених машинах. У Kubernetes ту саму роль виконує liveness probe.
+* **Бекапи лежать на тому самому хості.** Скрипт робить локальні копії з ротацією; для надійності їх треба копіювати в зовнішнє сховище (S3, інший сервер) і періодично перевіряти відновлення.
+* **Trivy лише звітує.** Результати сканування не блокують збірку.
+* **Моніторинг мінімальний.** Alertmanager не має receiver-а для реальних сповіщень, логи не централізовані (можна додати Loki + Promtail), Prometheus зберігає дані 7 днів.
+* **Міграції без відкату.** Власний раннер застосовує файли лише вперед; для складних схем краще Alembic.
+* **Скрипти логів і бекапів** розраховані на Linux (GNU `find`/`tar`, Bash). На Windows запускайте через Git Bash або WSL; `make` потрібно встановити окремо.

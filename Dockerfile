@@ -17,7 +17,21 @@ COPY app/requirements.txt .
 RUN pip install -r requirements.txt
 
 ############################
-# Stage 2: runtime — мінімальний фінальний образ
+# Stage 2 (необов'язковий): test — лінтер і тести в тому ж оточенні, що й прод.
+# Запуск: docker build --target test .   (або: make test)
+############################
+FROM builder AS test
+
+WORKDIR /src
+COPY requirements-dev.txt pyproject.toml ./
+COPY app/ app/
+COPY tests/ tests/
+RUN pip install -r requirements-dev.txt \
+    && ruff check . \
+    && pytest -q
+
+############################
+# Stage 3: runtime — мінімальний фінальний образ
 ############################
 FROM python:3.12-slim AS runtime
 

@@ -3,6 +3,7 @@ name: CI/CD
 on:
   push:
     branches: [main, master]
+    tags: ["v*"]            # git tag v1.2.3 -> образ з тегами 1.2.3 і 1.2
   pull_request:
     branches: [main, master]
   workflow_dispatch:
@@ -19,44 +20,105 @@ env:
 
 jobs:
   # ---------------------------------------------------------------------------
-  # Лінтери конфігурацій + тест Bash-скрипта із Завдання 2
+  # Лінтери конфігурацій + тест Bash-скриптів
   # ---------------------------------------------------------------------------
   lint:
-    name: Lint configs & test archive_logs.sh
+    name: Lint configs & test scripts
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
       - name: ShellCheck
-        run: shellcheck scripts/archive_logs.sh
+        run: shellcheck scripts/*.sh nginx/*.sh
 
       - name: Hadolint (Dockerfile)
         run: docker run --rm -i hadolint/hadolint:v2.12.0 < Dockerfile
 
       - name: Validate docker-compose.yml
-        run: docker compose --profile monitoring config --quiet
-
-      - name: Validate Prometheus config
         run: |
-          docker run --rm -v "$PWD/monitoring/prometheus:/cfg:ro" \
-            --entrypoint promtool prom/prometheus:v3.1.0 check config /cfg/prometheus.yml
+          cp .env.example .env
+          docker compose --profile monitoring config --quiet
 
-      - name: Functional test
+      - name: Validate Prometheus config, alert rules and Alertmanager config
+        run: |
+          set -euo pipefail
+          PROM="docker run --rm -v $PWD/monitoring/prometheus:/etc/prometheus:ro --entrypoint promtool prom/prometheus:v3.1.0"
+          $PROM check config /etc/prometheus/prometheus.yml
+          $PROM test rules /etc/prometheus/alerts_test.yml
+          docker run --rm -v "$PWD/monitoring/alertmanager:/cfg:ro" \
+            --entrypoint amtool prom/alertmanager:v0.28.0 check-config /cfg/alertmanager.yml
+
+      - name: archive_logs.sh — functional test
         run: |
           set -euo pipefail
           T=$(mktemp -d)
           mkdir -p "$T/sub"
           touch -d '10 days ago' "$T/old.log" "$T/sub/old file.log"
+          touch -d '3 days ago' "$T/mid.log"
           touch "$T/new.log"
 
-          ./scripts/archive_logs.sh "$T"
+          # сухий запуск нічого не змінює
+          bash scripts/archive_logs.sh -n "$T"
+          test -e "$T/old.log" && test ! -e "$T"/logs_*.tar.gz
 
+          # звичайний запуск: поріг 7 днів
+          bash scripts/archive_logs.sh "$T"
           ARCHIVE=$(ls "$T"/logs_*.tar.gz)
           test "$(tar -tzf "$ARCHIVE" | wc -l)" -eq 2      # 2 старі файли в архіві
-          test ! -e "$T/old.log"                           # оригінали видалені
-          test ! -e "$T/sub/old file.log"
-          test -e "$T/new.log"                             # свіжий файл не чіпали
+          test ! -e "$T/old.log" && test ! -e "$T/sub/old file.log"
+          test -e "$T/mid.log" && test -e "$T/new.log"     # свіжі файли не чіпали
+
+          # -d 2: тепер архівується і mid.log
+          rm -f "$ARCHIVE"
+          bash scripts/archive_logs.sh -d 2 "$T"
+          test ! -e "$T/mid.log" && test -e "$T/new.log"
+
+          # помилки: неіснуюча директорія -> код 2, нечисловий -d -> код 1
+          rc=0; bash scripts/archive_logs.sh /nonexistent || rc=$?; test "$rc" -eq 2
+          rc=0; bash scripts/archive_logs.sh -d abc "$T" || rc=$?; test "$rc" -eq 1
           echo "archive_logs.sh: OK"
+
+  # ---------------------------------------------------------------------------
+  # Unit- та інтеграційні тести Python-коду
+  # ---------------------------------------------------------------------------
+  test:
+    name: Python tests
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: test
+          POSTGRES_PASSWORD: test
+          POSTGRES_DB: test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U test -d test"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements-dev.txt
+
+      - run: pip install -r requirements-dev.txt
+
+      - name: Ruff
+        run: ruff check .
+
+      - name: Pytest (unit + integration з PostgreSQL)
+        env:
+          TEST_DATABASE_URL: postgresql://test:test@localhost:5432/test
+        run: pytest -q
+
+      - name: Ті самі тести всередині Docker-образу (target test)
+        run: docker build --target test --progress=plain .
 
   # ---------------------------------------------------------------------------
   # a) збірка -> b) тест -> c) публікація
@@ -64,10 +126,10 @@ jobs:
   build-test-publish:
     name: Build, test & publish image
     runs-on: ubuntu-latest
-    needs: lint
+    needs: [lint, test]
     permissions:
       contents: read
-      packages: write          # потрібно для push у GHCR через GITHUB_TOKEN
+      packages: write          # потрібно для push у GHCR
     steps:
       - uses: actions/checkout@v4
 
@@ -78,21 +140,40 @@ jobs:
         uses: docker/build-push-action@v6
         with:
           context: .
+          target: runtime
           load: true
           tags: ${{ env.TEST_IMAGE }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
-      # b) Тест: піднімаємо весь стек (web + db + nginx) з щойно зібраним образом
+      # Сканування на вразливості. Лише звіт (не блокує): базові образи часто мають
+      # вразливості без виправлення. Щоб блокувати — exit-code: "1".
+      - name: Trivy — vulnerability scan (report only)
+        uses: aquasecurity/trivy-action@0.28.0
+        continue-on-error: true
+        with:
+          image-ref: ${{ env.TEST_IMAGE }}
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: "0"
+
+      # b) Тест: піднімаємо весь стек з щойно зібраним образом.
+      # Паролі генеруються випадково — у репозиторії їх немає.
       - name: Start stack
         env:
           WEB_IMAGE: ${{ env.TEST_IMAGE }}
         run: |
-          cp .env.example .env
+          cat > .env <<EOF
+          POSTGRES_USER=app
+          POSTGRES_PASSWORD=$(openssl rand -hex 16)
+          POSTGRES_DB=appdb
+          GRAFANA_ADMIN_USER=admin
+          GRAFANA_ADMIN_PASSWORD=$(openssl rand -hex 16)
+          EOF
           # --wait чекає, поки контейнери з healthcheck стануть healthy
-          docker compose up -d --no-build --wait --wait-timeout 120
+          docker compose up -d --no-build --wait --wait-timeout 180
 
-      - name: Smoke test via Nginx (port 8080)
+      - name: Smoke test via Nginx (HTTP 8080, HTTPS 8443)
         run: |
           set -euo pipefail
           # /health повертає {"status":"ok"} лише коли є зв'язок з БД
@@ -100,14 +181,21 @@ jobs:
                http://localhost:8080/health | tee health.json
           jq -e '.status == "ok"' health.json
 
+          # HTTPS із самопідписаним сертифікатом (-k) + заголовки безпеки
+          curl -fsSk https://localhost:8443/health | jq -e '.status == "ok"'
+          curl -skI https://localhost:8443/ | grep -qi '^strict-transport-security'
+          curl -sI http://localhost:8080/ | grep -qi '^x-content-type-options: nosniff'
+
           # Лічильник у PostgreSQL має зростати між запитами
           V1=$(curl -fsS http://localhost:8080/ | jq '.visits')
           V2=$(curl -fsS http://localhost:8080/ | jq '.visits')
           echo "visits: $V1 -> $V2"
           test "$V2" -gt "$V1"
 
-          # Docker HEALTHCHECK з Dockerfile теж має бути healthy
+          # Docker HEALTHCHECK web і nginx мають бути healthy, autoheal — запущений
           test "$(docker inspect -f '{{.State.Health.Status}}' "$(docker compose ps -q web)")" = healthy
+          test "$(docker inspect -f '{{.State.Health.Status}}' "$(docker compose ps -q nginx)")" = healthy
+          test "$(docker inspect -f '{{.State.Running}}' "$(docker compose ps -q autoheal)")" = true
 
           # /metrics назовні закритий Nginx-ом, але доступний всередині мережі
           test "$(curl -s -o /dev/null -w '%{http_code}' http://localhost:8080/metrics)" = 403
@@ -116,8 +204,24 @@ jobs:
             | grep -q '^http_requests_total'
           echo "Smoke test: OK"
 
+      - name: Backup & restore test
+        run: |
+          set -euo pipefail
+          V=$(curl -fsS http://localhost:8080/ | jq '.visits')
+          bash scripts/backup_db.sh ./backups
+          BACKUP=$(ls backups/db_*.sql.gz)
+
+          curl -fsS http://localhost:8080/ >/dev/null          # ще один запис після бекапу
+          bash scripts/restore_db.sh -y "$BACKUP"
+
+          # після відновлення лічильник повернувся до стану бекапу (+1 за цей запит)
+          R=$(curl -fsS http://localhost:8080/ | jq '.visits')
+          echo "до бекапу: $V, після відновлення: $R"
+          test "$R" -eq $((V + 1))
+          echo "Backup & restore: OK"
+
       # Завдання 4c: моніторинг піднімається, Prometheus бачить усі targets
-      - name: Monitoring test (Prometheus + Grafana)
+      - name: Monitoring test (Prometheus + Alertmanager + Grafana)
         env:
           WEB_IMAGE: ${{ env.TEST_IMAGE }}
         run: |
@@ -134,14 +238,49 @@ jobs:
             sleep 3
           done
 
-          # Метрики додатку реально потрапили в Prometheus
+          # Метрики додатку потрапили в Prometheus, правила алертів завантажені
           curl -fsS http://localhost:9090/api/v1/query --data-urlencode 'query=http_requests_total' \
             | jq -e '.data.result | length > 0'
+          curl -fsS http://localhost:9090/api/v1/rules \
+            | jq -e '[.data.groups[].rules[] | select(.type == "alerting")] | length == 4'
+          curl -fsS http://localhost:9093/-/healthy
 
-          # Grafana жива і бачить datasource + дашборд з provisioning
+          # Grafana жива і бачить дашборд з provisioning
+          set -a; . ./.env; set +a
           curl -fsS http://localhost:3000/api/health | jq -e '.database == "ok"'
-          curl -fsS -u admin:admin "http://localhost:3000/api/search?query=DevOps" | jq -e 'length > 0'
+          curl -fsS -u "$GRAFANA_ADMIN_USER:$GRAFANA_ADMIN_PASSWORD" \
+            "http://localhost:3000/api/search?query=DevOps" | jq -e 'length > 0'
           echo "Monitoring test: OK"
+
+      # Зупиняємо БД: /health web стає 503 -> контейнер unhealthy -> autoheal його перезапускає.
+      # (Сам `restart: unless-stopped` у цьому випадку нічого б не зробив.)
+      - name: Autoheal test (unhealthy container gets restarted)
+        env:
+          WEB_IMAGE: ${{ env.TEST_IMAGE }}
+        run: |
+          set -euo pipefail
+          WEB=$(docker compose ps -q web)
+          STARTED=$(docker inspect -f '{{.State.StartedAt}}' "$WEB")
+          docker compose stop db
+
+          for i in $(seq 1 60); do
+            NOW=$(docker inspect -f '{{.State.StartedAt}}' "$WEB")
+            if [ "$NOW" != "$STARTED" ]; then
+              echo "web перезапущено autoheal-ом (спроба $i)"
+              break
+            fi
+            if [ "$i" -eq 60 ]; then
+              echo "autoheal не перезапустив web"
+              docker compose logs --tail=50 autoheal web
+              exit 1
+            fi
+            sleep 3
+          done
+
+          docker compose start db
+          docker compose --profile monitoring up -d --no-build --wait --wait-timeout 180
+          curl -fsS --retry 10 --retry-delay 3 --retry-all-errors http://localhost:8080/health
+          echo "Autoheal test: OK"
 
       - name: Logs on failure
         if: failure()
@@ -151,14 +290,15 @@ jobs:
         if: always()
         run: docker compose --profile monitoring down -v
 
-      # c) Публікація — лише на push у main/master (не на pull request)
+      # c) Публікація — лише на push (гілка або тег), не на pull request
       - name: Log in to GHCR
         if: github.event_name != 'pull_request'
         uses: docker/login-action@v3
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
+          # GHCR_TOKEN (PAT з write:packages) — якщо вбудований GITHUB_TOKEN не має доступу до пакета
+          password: ${{ secrets.GHCR_TOKEN || secrets.GITHUB_TOKEN }}
 
       - name: Image tags
         id: meta
@@ -168,12 +308,15 @@ jobs:
           tags: |
             type=raw,value=latest,enable={{is_default_branch}}
             type=sha,format=short
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
 
       - name: Push image
         if: github.event_name != 'pull_request'
         uses: docker/build-push-action@v6
         with:
           context: .
+          target: runtime
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}

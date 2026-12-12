@@ -1,0 +1,42 @@
+groups:
+  - name: devops-task
+    rules:
+      - alert: WebDown
+        expr: up{job="web"} == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Додаток недоступний"
+          description: "Prometheus не може зібрати метрики з {{ $labels.instance }} понад 1 хвилину."
+
+      - alert: PostgresDown
+        expr: pg_up == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "PostgreSQL недоступний"
+          description: "postgres-exporter не може підключитися до бази понад 1 хвилину."
+
+      - alert: HighErrorRate
+        expr: |
+          sum(rate(http_requests_total{status=~"5.."}[5m]))
+            / sum(rate(http_requests_total[5m])) > 0.05
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Багато помилок 5xx"
+          description: "Частка відповідей 5xx перевищує 5% протягом 2 хвилин."
+
+      - alert: HighLatencyP95
+        expr: |
+          histogram_quantile(0.95,
+            sum by (le) (rate(http_request_duration_seconds_bucket[5m]))) > 1
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Повільні відповіді"
+          description: "p95 часу відповіді перевищує 1 секунду протягом 5 хвилин."

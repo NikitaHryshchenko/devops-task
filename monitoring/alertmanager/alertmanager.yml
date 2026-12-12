@@ -1,0 +1,21 @@
+# Мінімальна конфігурація Alertmanager: алерти групуються й показуються в UI
+# (http://localhost:9093). Щоб отримувати сповіщення, додайте receiver
+# (webhook, Telegram, Slack, email) — приклад нижче закоментований.
+route:
+  receiver: default
+  group_by: [alertname]
+  group_wait: 10s
+  group_interval: 1m
+  repeat_interval: 4h
+
+receivers:
+  - name: default
+    # webhook_configs:
+    #   - url: https://example.com/alert-webhook
+    #     send_resolved: true
+
+inhibit_rules:
+  # Якщо додаток "впав" — не засипаємо попередженнями про помилки/затримки
+  - source_matchers: [alertname = "WebDown"]
+    target_matchers: [severity = "warning"]
+    equal: []

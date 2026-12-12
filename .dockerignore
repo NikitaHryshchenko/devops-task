@@ -9,9 +9,11 @@ __pycache__/
 .venv/
 venv/
 .pytest_cache/
+.ruff_cache/
 
 # Секрети та локальні налаштування
 .env
+backups/
 
 # Файли, які не потрібні всередині образу
 docker-compose*.yml

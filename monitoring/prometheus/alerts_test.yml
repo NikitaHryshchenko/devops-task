@@ -1,0 +1,77 @@
+# Unit-тести правил алертів:  promtool test rules alerts_test.yml
+rule_files:
+  - alerts.yml
+
+evaluation_interval: 1m
+
+tests:
+  # --- додаток "падає" на 3-й хвилині -------------------------------------
+  - interval: 1m
+    input_series:
+      - series: 'up{job="web", instance="web:5000"}'
+        values: '1 1 0 0 0 0 0'
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: WebDown
+        exp_alerts: []          # ще не минула 1 хвилина "for"
+      - eval_time: 5m
+        alertname: WebDown
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              job: web
+              instance: "web:5000"
+            exp_annotations:
+              summary: "Додаток недоступний"
+              description: "Prometheus не може зібрати метрики з web:5000 понад 1 хвилину."
+
+  # --- PostgreSQL недоступний ---------------------------------------------
+  - interval: 1m
+    input_series:
+      - series: 'pg_up{job="postgres", instance="postgres-exporter:9187"}'
+        values: '1 0 0 0 0'
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: PostgresDown
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              job: postgres
+              instance: "postgres-exporter:9187"
+            exp_annotations:
+              summary: "PostgreSQL недоступний"
+              description: "postgres-exporter не може підключитися до бази понад 1 хвилину."
+
+  # --- 10% відповідей — 5xx ------------------------------------------------
+  - interval: 1m
+    input_series:
+      - series: 'http_requests_total{method="GET", endpoint="/", status="200"}'
+        values: '0+90x15'
+      - series: 'http_requests_total{method="GET", endpoint="/", status="500"}'
+        values: '0+10x15'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: HighErrorRate
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+            exp_annotations:
+              summary: "Багато помилок 5xx"
+              description: "Частка відповідей 5xx перевищує 5% протягом 2 хвилин."
+
+  # --- здорова робота: алертів немає ---------------------------------------
+  - interval: 1m
+    input_series:
+      - series: 'up{job="web", instance="web:5000"}'
+        values: '1x15'
+      - series: 'http_requests_total{method="GET", endpoint="/", status="200"}'
+        values: '0+100x15'
+      - series: 'http_requests_total{method="GET", endpoint="/", status="500"}'
+        values: '0x15'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: WebDown
+        exp_alerts: []
+      - eval_time: 12m
+        alertname: HighErrorRate
+        exp_alerts: []
