@@ -14,13 +14,10 @@ from prometheus_client import (
     multiprocess,
 )
 
+from db_config import get_connect_kwargs
 from migrate import apply_migrations
 
 app = Flask(__name__)
-
-DATABASE_URL = os.environ.get(
-    "DATABASE_URL", "postgresql://app:change_me@db:5432/appdb"
-)
 
 # --- Метрики Prometheus ------------------------------------------------------
 # Усі метрики з labels: значення створюються лише під час запитів (вже у
@@ -56,7 +53,7 @@ def _record_metrics(response):
 
 # --- База даних --------------------------------------------------------------
 def get_conn():
-    return psycopg2.connect(DATABASE_URL, connect_timeout=3)
+    return psycopg2.connect(**get_connect_kwargs())
 
 
 @contextmanager

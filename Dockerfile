@@ -40,8 +40,13 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PATH="/opt/venv/bin:$PATH" \
     PROMETHEUS_MULTIPROC_DIR=/tmp/prometheus_multiproc
 
-# Запуск не від root
-RUN groupadd --system app && useradd --system --gid app --no-create-home app
+# Оновлюємо системні пакети з виправленими CVE, щоб образ проходив Trivy-скан
+# hadolint ignore=DL3005
+RUN apt-get update \
+    && apt-get upgrade -y --no-install-recommends \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd --system app \
+    && useradd --system --gid app --no-create-home app
 
 WORKDIR /app
 COPY --from=builder /opt/venv /opt/venv

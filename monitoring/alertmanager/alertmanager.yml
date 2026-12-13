@@ -1,18 +1,31 @@
-# Мінімальна конфігурація Alertmanager: алерти групуються й показуються в UI
-# (http://localhost:9093). Щоб отримувати сповіщення, додайте receiver
-# (webhook, Telegram, Slack, email) — приклад нижче закоментований.
+# Конфігурація Alertmanager з активним webhook receiver-ом.
+# Для відправки у зовнішні канали (Slack, Telegram, власний webhook) задайте
+# змінні оточення у .env: ALERT_WEBHOOK_URL, SLACK_WEBHOOK_URL або
+# TELEGRAM_BOT_TOKEN + TELEGRAM_CHAT_ID (обробляється entrypoint.sh).
 route:
-  receiver: default
-  group_by: [alertname]
+  receiver: default-webhook
+  group_by: [alertname, severity]
   group_wait: 10s
   group_interval: 1m
   repeat_interval: 4h
+  routes:
+    - matchers:
+        - severity = "critical"
+      receiver: critical-webhook
+      repeat_interval: 30m
 
 receivers:
-  - name: default
-    # webhook_configs:
-    #   - url: https://example.com/alert-webhook
-    #     send_resolved: true
+  - name: default-webhook
+    webhook_configs:
+      - url: http://alert-webhook:9094/alerts
+        send_resolved: true
+        max_alerts: 20
+
+  - name: critical-webhook
+    webhook_configs:
+      - url: http://alert-webhook:9094/alerts
+        send_resolved: true
+        max_alerts: 20
 
 inhibit_rules:
   # Якщо додаток "впав" — не засипаємо попередженнями про помилки/затримки

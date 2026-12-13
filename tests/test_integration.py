@@ -17,30 +17,38 @@ pytestmark = pytest.mark.skipif(not URL, reason="TEST_DATABASE_URL не зада
 def conn():
     connection = psycopg2.connect(URL)
     with connection.cursor() as cur:
-        cur.execute("DROP TABLE IF EXISTS visits, schema_migrations CASCADE")
+        cur.execute("DROP TABLE IF EXISTS visits, schema_migrations, alembic_version CASCADE")
     connection.commit()
     yield connection
     connection.close()
 
 
-def test_migrations_create_schema_and_are_idempotent(conn):
+def test_migrations_create_schema_and_support_rollback(conn):
     first = migrate.apply_migrations(conn)
-    assert first, "на чистій базі мають застосуватись міграції"
+    assert first == ["001", "002"], "на чистій базі мають застосуватись міграції"
     assert migrate.apply_migrations(conn) == []
 
     with conn.cursor() as cur:
         cur.execute("INSERT INTO visits (user_agent) VALUES ('test')")
         cur.execute("SELECT count(*) FROM visits")
         assert cur.fetchone()[0] == 1
-        cur.execute("SELECT count(*) FROM schema_migrations")
-        assert cur.fetchone()[0] == len(first)
+        cur.execute("SELECT version_num FROM alembic_version")
+        assert cur.fetchone()[0] == "002"
     conn.commit()
+
+    # Перевірка реального відкату індексу й таблиці в PostgreSQL
+    assert migrate.rollback_migrations(conn, "-1") == ["002"]
+    assert migrate.get_current_revisions(conn) == ("001",)
+    assert migrate.rollback_migrations(conn, "base") == ["001"]
+    assert migrate.get_current_revisions(conn) == ()
 
 
 def test_migrations_work_on_pre_existing_table(conn):
     """База, створена до появи міграцій, не ламається."""
     with conn.cursor() as cur:
-        cur.execute("CREATE TABLE visits (id SERIAL PRIMARY KEY, visited_at TIMESTAMPTZ "
-                    "NOT NULL DEFAULT now(), user_agent TEXT)")
+        cur.execute(
+            "CREATE TABLE visits (id SERIAL PRIMARY KEY, visited_at TIMESTAMPTZ "
+            "NOT NULL DEFAULT now(), user_agent TEXT)"
+        )
     conn.commit()
-    assert migrate.apply_migrations(conn)
+    assert migrate.apply_migrations(conn) == ["001", "002"]

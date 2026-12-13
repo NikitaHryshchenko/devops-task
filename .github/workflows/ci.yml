@@ -20,7 +20,7 @@ env:
 
 jobs:
   # ---------------------------------------------------------------------------
-  # Лінтери конфігурацій + тест Bash-скриптів
+  # Лінтери конфігурацій + тест скриптів (Bash і кросплатформного Python)
   # ---------------------------------------------------------------------------
   lint:
     name: Lint configs & test scripts
@@ -29,15 +29,17 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: ShellCheck
-        run: shellcheck scripts/*.sh nginx/*.sh
+        run: shellcheck scripts/*.sh nginx/*.sh monitoring/alertmanager/entrypoint.sh
 
       - name: Hadolint (Dockerfile)
         run: docker run --rm -i hadolint/hadolint:v2.12.0 < Dockerfile
 
-      - name: Validate docker-compose.yml
+      - name: Validate docker-compose.yml and docker-compose.secrets.yml
         run: |
           cp .env.example .env
-          docker compose --profile monitoring config --quiet
+          bash scripts/init_secrets.sh
+          docker compose --profile monitoring --profile letsencrypt config --quiet
+          docker compose -f docker-compose.yml -f docker-compose.secrets.yml --profile monitoring config --quiet
 
       - name: Validate Prometheus config, alert rules and Alertmanager config
         run: |
@@ -48,38 +50,41 @@ jobs:
           docker run --rm -v "$PWD/monitoring/alertmanager:/cfg:ro" \
             --entrypoint amtool prom/alertmanager:v0.28.0 check-config /cfg/alertmanager.yml
 
-      - name: archive_logs.sh — functional test
+      - name: archive_logs.sh & archive_logs.py — functional test
         run: |
           set -euo pipefail
-          T=$(mktemp -d)
-          mkdir -p "$T/sub"
-          touch -d '10 days ago' "$T/old.log" "$T/sub/old file.log"
-          touch -d '3 days ago' "$T/mid.log"
-          touch "$T/new.log"
+          for runner in "bash scripts/archive_logs.sh" "python3 scripts/archive_logs.py"; do
+            T=$(mktemp -d)
+            mkdir -p "$T/sub"
+            touch -d '10 days ago' "$T/old.log" "$T/sub/old file.log"
+            touch -d '3 days ago' "$T/mid.log"
+            touch "$T/new.log"
 
-          # сухий запуск нічого не змінює
-          bash scripts/archive_logs.sh -n "$T"
-          test -e "$T/old.log" && test ! -e "$T"/logs_*.tar.gz
+            # сухий запуск нічого не змінює
+            $runner -n "$T"
+            test -e "$T/old.log" && test ! -e "$T"/logs_*.tar.gz
 
-          # звичайний запуск: поріг 7 днів
-          bash scripts/archive_logs.sh "$T"
-          ARCHIVE=$(ls "$T"/logs_*.tar.gz)
-          test "$(tar -tzf "$ARCHIVE" | wc -l)" -eq 2      # 2 старі файли в архіві
-          test ! -e "$T/old.log" && test ! -e "$T/sub/old file.log"
-          test -e "$T/mid.log" && test -e "$T/new.log"     # свіжі файли не чіпали
+            # звичайний запуск: поріг 7 днів
+            $runner "$T"
+            ARCHIVE=$(ls "$T"/logs_*.tar.gz)
+            test "$(tar -tzf "$ARCHIVE" | wc -l)" -eq 2
+            test ! -e "$T/old.log" && test ! -e "$T/sub/old file.log"
+            test -e "$T/mid.log" && test -e "$T/new.log"
 
-          # -d 2: тепер архівується і mid.log
-          rm -f "$ARCHIVE"
-          bash scripts/archive_logs.sh -d 2 "$T"
-          test ! -e "$T/mid.log" && test -e "$T/new.log"
+            # -d 2: тепер архівується і mid.log
+            rm -f "$ARCHIVE"
+            $runner -d 2 "$T"
+            test ! -e "$T/mid.log" && test -e "$T/new.log"
+            rm -rf "$T"
+          done
 
-          # помилки: неіснуюча директорія -> код 2, нечисловий -d -> код 1
           rc=0; bash scripts/archive_logs.sh /nonexistent || rc=$?; test "$rc" -eq 2
-          rc=0; bash scripts/archive_logs.sh -d abc "$T" || rc=$?; test "$rc" -eq 1
-          echo "archive_logs.sh: OK"
+          rc=0; bash scripts/archive_logs.sh -d abc /tmp || rc=$?; test "$rc" -eq 1
+          rc=0; python3 scripts/archive_logs.py /nonexistent || rc=$?; test "$rc" -eq 2
+          echo "archive_logs (sh + py): OK"
 
   # ---------------------------------------------------------------------------
-  # Unit- та інтеграційні тести Python-коду
+  # Unit- та інтеграційні тести Python-коду (включно з Alembic upgrade/downgrade)
   # ---------------------------------------------------------------------------
   test:
     name: Python tests
@@ -89,7 +94,7 @@ jobs:
         image: postgres:16-alpine
         env:
           POSTGRES_USER: test
-          POSTGRES_PASSWORD: test
+          POSTGRES_PASSWORD: "p@ss:w/ord#123!"
           POSTGRES_DB: test
         ports:
           - 5432:5432
@@ -112,30 +117,31 @@ jobs:
       - name: Ruff
         run: ruff check .
 
-      - name: Pytest (unit + integration з PostgreSQL)
+      - name: Pytest (unit + integration з PostgreSQL і спецсимволами в паролі)
         env:
-          TEST_DATABASE_URL: postgresql://test:test@localhost:5432/test
+          TEST_DATABASE_URL: "postgresql://test:p%40ss%3Aw%2Ford%23123%21@localhost:5432/test"
         run: pytest -q
 
       - name: Ті самі тести всередині Docker-образу (target test)
         run: docker build --target test --progress=plain .
 
   # ---------------------------------------------------------------------------
-  # a) збірка -> b) тест -> c) публікація
+  # a) збірка + блокуюче Trivy-сканування -> b) тест стеку -> c) публікація
   # ---------------------------------------------------------------------------
   build-test-publish:
-    name: Build, test & publish image
+    name: Build, scan, test & publish image
     runs-on: ubuntu-latest
     needs: [lint, test]
     permissions:
       contents: read
-      packages: write          # потрібно для push у GHCR
+      packages: write
+    outputs:
+      image_ref: ${{ steps.published.outputs.image_ref }}
     steps:
       - uses: actions/checkout@v4
 
       - uses: docker/setup-buildx-action@v3
 
-      # a) Збірка образу (завантажується в локальний Docker для тесту)
       - name: Build image
         uses: docker/build-push-action@v6
         with:
@@ -146,87 +152,79 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
-      # Сканування на вразливості. Лише звіт (не блокує): базові образи часто мають
-      # вразливості без виправлення. Щоб блокувати — exit-code: "1".
-      - name: Trivy — vulnerability scan (report only)
+      # Сканування на вразливості БЛОКУЄ збірку (exit-code: "1") для HIGH/CRITICAL із фіксами
+      - name: Trivy — vulnerability scan (blocking)
         uses: aquasecurity/trivy-action@v0.36.0
-        continue-on-error: true
         with:
           image-ref: ${{ env.TEST_IMAGE }}
           severity: HIGH,CRITICAL
           ignore-unfixed: true
-          exit-code: "0"
+          exit-code: "1"
 
-      # b) Тест: піднімаємо весь стек з щойно зібраним образом.
-      # Паролі генеруються випадково — у репозиторії їх немає.
-      - name: Start stack
+      # b) Тест стеку із Docker Secrets і паролем зі спецсимволами
+      - name: Start stack (Docker Secrets + special chars)
         env:
           WEB_IMAGE: ${{ env.TEST_IMAGE }}
         run: |
-          cat > .env <<EOF
-          POSTGRES_USER=app
-          POSTGRES_PASSWORD=$(openssl rand -hex 16)
-          POSTGRES_DB=appdb
-          GRAFANA_ADMIN_USER=admin
-          GRAFANA_ADMIN_PASSWORD=$(openssl rand -hex 16)
-          EOF
-          # --wait чекає, поки контейнери з healthcheck стануть healthy
-          docker compose up -d --no-build --wait --wait-timeout 180
+          cp .env.example .env
+          bash scripts/init_secrets.sh -f
+          docker compose -f docker-compose.yml -f docker-compose.secrets.yml \
+            up -d --no-build --wait --wait-timeout 180
 
       - name: Smoke test via Nginx (HTTP 8080, HTTPS 8443)
         run: |
           set -euo pipefail
-          # /health повертає {"status":"ok"} лише коли є зв'язок з БД
           curl -fsS --retry 10 --retry-delay 2 --retry-all-errors \
                http://localhost:8080/health | tee health.json
           jq -e '.status == "ok"' health.json
 
-          # HTTPS із самопідписаним сертифікатом (-k) + заголовки безпеки
           curl -fsSk https://localhost:8443/health | jq -e '.status == "ok"'
           curl -skI https://localhost:8443/ | grep -qi '^strict-transport-security'
           curl -sI http://localhost:8080/ | grep -qi '^x-content-type-options: nosniff'
 
-          # Лічильник у PostgreSQL має зростати між запитами
           V1=$(curl -fsS http://localhost:8080/ | jq '.visits')
           V2=$(curl -fsS http://localhost:8080/ | jq '.visits')
           echo "visits: $V1 -> $V2"
           test "$V2" -gt "$V1"
 
-          # Docker HEALTHCHECK web і nginx мають бути healthy, autoheal — запущений
           test "$(docker inspect -f '{{.State.Health.Status}}' "$(docker compose ps -q web)")" = healthy
           test "$(docker inspect -f '{{.State.Health.Status}}' "$(docker compose ps -q nginx)")" = healthy
           test "$(docker inspect -f '{{.State.Running}}' "$(docker compose ps -q autoheal)")" = true
+          # Перевіряємо, що autoheal не має монтування /var/run/docker.sock
+          test "$(docker inspect -f '{{range .Mounts}}{{.Source}} {{end}}' "$(docker compose ps -q autoheal)" | grep -c 'docker.sock')" -eq 0
 
-          # /metrics назовні закритий Nginx-ом, але доступний всередині мережі
           test "$(curl -s -o /dev/null -w '%{http_code}' http://localhost:8080/metrics)" = 403
           docker compose exec -T web python -c \
             "import urllib.request; print(urllib.request.urlopen('http://127.0.0.1:5000/metrics').read().decode())" \
             | grep -q '^http_requests_total'
           echo "Smoke test: OK"
 
-      - name: Backup & restore test
+      - name: Backup, verify_backup & restore test
         run: |
           set -euo pipefail
           V=$(curl -fsS http://localhost:8080/ | jq '.visits')
           bash scripts/backup_db.sh ./backups
           BACKUP=$(ls backups/db_*.sql.gz)
+          test -f "${BACKUP}.sha256"
 
-          curl -fsS http://localhost:8080/ >/dev/null          # ще один запис після бекапу
+          # Ізольована перевірка відновлення в окремому тимчасовому контейнері
+          bash scripts/verify_backup.sh "$BACKUP"
+
+          curl -fsS http://localhost:8080/ >/dev/null
           bash scripts/restore_db.sh -y "$BACKUP"
 
-          # після відновлення лічильник повернувся до стану бекапу (+1 за цей запит)
           R=$(curl -fsS http://localhost:8080/ | jq '.visits')
           echo "до бекапу: $V, після відновлення: $R"
           test "$R" -eq $((V + 1))
-          echo "Backup & restore: OK"
+          echo "Backup, verify & restore: OK"
 
-      # Завдання 4c: моніторинг піднімається, Prometheus бачить усі targets
-      - name: Monitoring test (Prometheus + Alertmanager + Grafana)
+      - name: Monitoring & centralized logging test (Prometheus + Alertmanager + Grafana + Loki + Promtail)
         env:
           WEB_IMAGE: ${{ env.TEST_IMAGE }}
         run: |
           set -euo pipefail
-          docker compose --profile monitoring up -d --no-build --wait --wait-timeout 180
+          docker compose -f docker-compose.yml -f docker-compose.secrets.yml \
+            --profile monitoring up -d --no-build --wait --wait-timeout 180
 
           for i in $(seq 1 30); do
             TARGETS=$(curl -fsS http://localhost:9090/api/v1/targets)
@@ -238,23 +236,23 @@ jobs:
             sleep 3
           done
 
-          # Метрики додатку потрапили в Prometheus, правила алертів завантажені
           curl -fsS http://localhost:9090/api/v1/query --data-urlencode 'query=http_requests_total' \
             | jq -e '.data.result | length > 0'
           curl -fsS http://localhost:9090/api/v1/rules \
             | jq -e '[.data.groups[].rules[] | select(.type == "alerting")] | length == 4'
           curl -fsS http://localhost:9093/-/healthy
+          docker compose exec -T alert-webhook python -c \
+            "import urllib.request; print(urllib.request.urlopen('http://127.0.0.1:9094/health').read().decode())"
+          docker compose exec -T loki wget -qO- http://127.0.0.1:3100/ready
+          test "$(docker inspect -f '{{.State.Running}}' "$(docker compose ps -q promtail)")" = true
 
-          # Grafana жива і бачить дашборд з provisioning
-          set -a; . ./.env; set +a
+          GRAFANA_PASS=$(cat secrets/grafana_admin_password.txt)
           curl -fsS http://localhost:3000/api/health | jq -e '.database == "ok"'
-          curl -fsS -u "$GRAFANA_ADMIN_USER:$GRAFANA_ADMIN_PASSWORD" \
-            "http://localhost:3000/api/search?query=DevOps" | jq -e 'length > 0'
-          echo "Monitoring test: OK"
+          curl -fsS -u "admin:${GRAFANA_PASS}" \
+            "http://localhost:3000/api/search?query=DevOps" | jq -e 'length >= 2'
+          echo "Monitoring & logging test: OK"
 
-      # Зупиняємо БД: /health web стає 503 -> контейнер unhealthy -> autoheal його перезапускає.
-      # (Сам `restart: unless-stopped` у цьому випадку нічого б не зробив.)
-      - name: Autoheal test (unhealthy container gets restarted)
+      - name: Autoheal via socket-proxy test
         env:
           WEB_IMAGE: ${{ env.TEST_IMAGE }}
         run: |
@@ -266,19 +264,20 @@ jobs:
           for i in $(seq 1 60); do
             NOW=$(docker inspect -f '{{.State.StartedAt}}' "$WEB")
             if [ "$NOW" != "$STARTED" ]; then
-              echo "web перезапущено autoheal-ом (спроба $i)"
+              echo "web перезапущено autoheal-ом через socket-proxy (спроба $i)"
               break
             fi
             if [ "$i" -eq 60 ]; then
               echo "autoheal не перезапустив web"
-              docker compose logs --tail=50 autoheal web
+              docker compose logs --tail=50 autoheal docker-proxy web
               exit 1
             fi
             sleep 3
           done
 
           docker compose start db
-          docker compose --profile monitoring up -d --no-build --wait --wait-timeout 180
+          docker compose -f docker-compose.yml -f docker-compose.secrets.yml \
+            --profile monitoring up -d --no-build --wait --wait-timeout 180
           curl -fsS --retry 10 --retry-delay 3 --retry-all-errors http://localhost:8080/health
           echo "Autoheal test: OK"
 
@@ -297,7 +296,6 @@ jobs:
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
-          # GHCR_TOKEN (PAT з write:packages) — якщо вбудований GITHUB_TOKEN не має доступу до пакета
           password: ${{ secrets.GHCR_TOKEN || secrets.GITHUB_TOKEN }}
 
       - name: Image tags
@@ -320,4 +318,90 @@ jobs:
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha   # шари вже в кеші — повторної збірки фактично немає
+          cache-from: type=gha
+
+      - name: Export primary image ref for CD
+        id: published
+        if: github.event_name != 'pull_request'
+        run: |
+          FIRST_TAG=$(printf '%s\n' "${{ steps.meta.outputs.tags }}" | head -n1)
+          echo "image_ref=${FIRST_TAG}" >> "$GITHUB_OUTPUT"
+
+  # ---------------------------------------------------------------------------
+  # d) Continuous Deployment (CD): автоматичне розгортання на VPS (SSH) або K8s
+  # ---------------------------------------------------------------------------
+  deploy:
+    name: Deploy to production
+    runs-on: ubuntu-latest
+    needs: build-test-publish
+    if: github.event_name != 'pull_request'
+    environment: production
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Deploy to VPS via SSH (Docker Compose)
+        env:
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+          DEPLOY_PORT: ${{ secrets.DEPLOY_PORT }}
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_PATH: ${{ secrets.DEPLOY_PATH }}
+          IMAGE_REF: ${{ needs.build-test-publish.outputs.image_ref }}
+          GHCR_READ_TOKEN: ${{ secrets.GHCR_TOKEN || secrets.GITHUB_TOKEN }}
+          GITHUB_ACTOR: ${{ github.actor }}
+          PUBLIC_HEALTH_URL: ${{ vars.PUBLIC_HEALTH_URL }}
+        run: |
+          set -euo pipefail
+          if [ -z "$DEPLOY_HOST" ] || [ -z "$DEPLOY_SSH_KEY" ]; then
+            echo "DEPLOY_HOST / DEPLOY_SSH_KEY не задані у секретах середовища production — SSH-деплой пропущено."
+            exit 0
+          fi
+
+          mkdir -p ~/.ssh
+          printf '%s\n' "$DEPLOY_SSH_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          PORT="${DEPLOY_PORT:-22}"
+          USER="${DEPLOY_USER:-deploy}"
+          APP_DIR="${DEPLOY_PATH:-/opt/devops-task}"
+          ssh-keyscan -p "$PORT" -H "$DEPLOY_HOST" >> ~/.ssh/known_hosts
+
+          # Синхронізуємо конфіги на сервер і оновлюємо образ
+          rsync -az --delete \
+            --exclude='.env' --exclude='secrets/' --exclude='backups/' --exclude='.git/' \
+            -e "ssh -i ~/.ssh/deploy_key -p $PORT" \
+            ./ "${USER}@${DEPLOY_HOST}:${APP_DIR}/"
+
+          ssh -i ~/.ssh/deploy_key -p "$PORT" "${USER}@${DEPLOY_HOST}" bash -s <<EOF
+            set -euo pipefail
+            cd "${APP_DIR}"
+            echo "${GHCR_READ_TOKEN}" | docker login "${{ env.REGISTRY }}" -u "${GITHUB_ACTOR}" --password-stdin
+            export WEB_IMAGE="${IMAGE_REF}"
+            if [ -f docker-compose.secrets.yml ] && [ -s secrets/postgres_password.txt ]; then
+              docker compose -f docker-compose.yml -f docker-compose.secrets.yml pull
+              docker compose -f docker-compose.yml -f docker-compose.secrets.yml up -d --remove-orphans --wait --wait-timeout 180
+            else
+              docker compose pull
+              docker compose up -d --remove-orphans --wait --wait-timeout 180
+            fi
+          EOF
+
+          if [ -n "$PUBLIC_HEALTH_URL" ]; then
+            curl -fsS --retry 10 --retry-delay 3 --retry-all-errors "$PUBLIC_HEALTH_URL"
+          fi
+
+      - name: Deploy to Kubernetes (optional)
+        env:
+          KUBE_CONFIG: ${{ secrets.KUBE_CONFIG }}
+          IMAGE_REF: ${{ needs.build-test-publish.outputs.image_ref }}
+        run: |
+          set -euo pipefail
+          if [ -z "$KUBE_CONFIG" ]; then
+            echo "KUBE_CONFIG не заданий — Kubernetes-деплой пропущено."
+            exit 0
+          fi
+          mkdir -p ~/.kube
+          printf '%s\n' "$KUBE_CONFIG" > ~/.kube/config
+          chmod 600 ~/.kube/config
+          kubectl apply -k k8s/
+          kubectl -n devops-task set image deployment/web "web=${IMAGE_REF}"
+          kubectl -n devops-task rollout status deployment/web --timeout=180s

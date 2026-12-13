@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+# init_secrets.sh — генерує локальні файли секретів для Docker Secrets (./secrets/*.txt).
+# Використовує випадкові символи, включаючи спецсимволи. Не перезаписує існуючі файли без -f.
+set -euo pipefail
+
+FORCE=0
+if [[ "${1:-}" == "-f" || "${1:-}" == "--force" ]]; then
+    FORCE=1
+fi
+
+SECRETS_DIR="${SECRETS_DIR:-./secrets}"
+mkdir -p "$SECRETS_DIR"
+chmod 700 "$SECRETS_DIR"
+
+generate_secret() {
+    local file="$1"
+    if [[ -s "$file" && "$FORCE" -ne 1 ]]; then
+        echo "Секрет вже існує (пропуск): $file"
+        return
+    fi
+    # Генеруємо пароль із літер, цифр та безпечних спецсимволів
+    LC_ALL=C tr -dc 'A-Za-z0-9!@#%^&*_-+=' </dev/urandom | head -c 32 > "$file"
+    chmod 600 "$file"
+    echo "Створено секрет: $file"
+}
+
+generate_secret "$SECRETS_DIR/postgres_password.txt"
+generate_secret "$SECRETS_DIR/grafana_admin_password.txt"

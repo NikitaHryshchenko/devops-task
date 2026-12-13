@@ -11,6 +11,11 @@ location = /nginx-health {
     return 200 "ok\n";
 }
 
+# HTTP-01 challenge для Let's Encrypt / Certbot
+location ^~ /.well-known/acme-challenge/ {
+    root /var/www/certbot;
+}
+
 # Метрики читає лише Prometheus всередині мережі Docker — назовні не віддаємо
 location = /metrics {
     return 403;

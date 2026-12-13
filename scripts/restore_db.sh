@@ -26,6 +26,13 @@ FILE="$1"
 [[ -f "$FILE" ]] || die "Файл '$FILE' не знайдено."
 gzip -t "$FILE" || die "'$FILE' не є цілим gzip-архівом."
 
+if [[ -f "${FILE}.sha256" ]]; then
+    EXPECTED_HASH=$(awk '{print $1}' "${FILE}.sha256")
+    ACTUAL_HASH=$(sha256sum "$FILE" | awk '{print $1}')
+    [[ "$EXPECTED_HASH" == "$ACTUAL_HASH" ]] || die "Контрольна сума SHA-256 не збігається для '$FILE'."
+    log "Контрольна сума SHA-256 підтверджена."
+fi
+
 if [[ $ASSUME_YES -ne 1 ]]; then
     read -r -p "Дані в базі буде ЗАМІНЕНО вмістом '$FILE'. Продовжити? [y/N] " answer
     [[ "$answer" =~ ^[yY]$ ]] || die "Скасовано."
