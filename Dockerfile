@@ -3,7 +3,7 @@
 ############################
 # Stage 1: builder — ставимо залежності у віртуальне оточення
 ############################
-FROM python:3.12-slim AS builder
+FROM python:3.13-slim AS builder
 
 ENV PIP_NO_CACHE_DIR=1 \
     PIP_DISABLE_PIP_VERSION_CHECK=1
@@ -33,7 +33,7 @@ RUN pip install -r requirements-dev.txt \
 ############################
 # Stage 3: runtime — мінімальний фінальний образ
 ############################
-FROM python:3.12-slim AS runtime
+FROM python:3.13-slim AS runtime
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
