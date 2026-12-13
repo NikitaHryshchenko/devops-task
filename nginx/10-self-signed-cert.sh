@@ -21,12 +21,28 @@ if [ "$TLS_DOMAIN" != "localhost" ] && [ -s "$LE_CERT" ] && [ -s "$LE_KEY" ]; th
 elif [ -s "$CERT_DIR/tls.crt" ] && [ -s "$CERT_DIR/tls.key" ]; then
     echo "10-self-signed-cert: сертифікат уже є, пропускаю"
 else
-    command -v openssl >/dev/null 2>&1 || apk add --no-cache openssl >/dev/null
-    mkdir -p "$CERT_DIR"
-    openssl req -x509 -newkey rsa:2048 -nodes -days 365 \
-        -keyout "$CERT_DIR/tls.key" -out "$CERT_DIR/tls.crt" \
-        -subj "/CN=${TLS_DOMAIN}" \
-        -addext "subjectAltName=DNS:${TLS_DOMAIN},DNS:localhost,IP:127.0.0.1" 2>/dev/null
-    chmod 600 "$CERT_DIR/tls.key"
-    echo "10-self-signed-cert: створено самопідписаний сертифікат у $CERT_DIR (CN=${TLS_DOMAIN})"
+    if ! command -v openssl >/dev/null 2>&1; then
+        for _attempt in 1 2 3 4 5; do
+            if apk add --no-cache openssl >/dev/null; then
+                break
+            fi
+            echo "10-self-signed-cert: повтор спроби встановлення openssl (${_attempt}/5)..." >&2
+            sleep 3
+        done
+    fi
+    command -v openssl >/dev/null 2>&1 || {
+        echo "10-self-signed-cert: ПОМИЛКА — не вдалося встановити openssl" >&2
+    }
+    if command -v openssl >/dev/null 2>&1; then
+        mkdir -p "$CERT_DIR"
+        if openssl req -x509 -newkey rsa:2048 -nodes -days 365 \
+            -keyout "$CERT_DIR/tls.key" -out "$CERT_DIR/tls.crt" \
+            -subj "/CN=${TLS_DOMAIN}" \
+            -addext "subjectAltName=DNS:${TLS_DOMAIN},DNS:localhost,IP:127.0.0.1" 2>/dev/null; then
+            chmod 600 "$CERT_DIR/tls.key"
+            echo "10-self-signed-cert: створено самопідписаний сертифікат у $CERT_DIR (CN=${TLS_DOMAIN})"
+        else
+            echo "10-self-signed-cert: ПОМИЛКА генерації сертифіката" >&2
+        fi
+    fi
 fi

@@ -78,6 +78,7 @@ services:
       test: ["CMD", "wget", "-qO-", "http://127.0.0.1/nginx-health"]
       interval: 10s
       timeout: 3s
+      start_period: 20s
       retries: 3
     depends_on:
       web:
