@@ -63,7 +63,22 @@ def verify_backup(file_path: Path) -> None:
     try:
         for _ in range(30):
             res = subprocess.run(
-                ["docker", "exec", cid, "pg_isready", "-U", "verify", "-d", "verifydb"],
+                [
+                    "docker",
+                    "exec",
+                    "-e",
+                    "PGPASSWORD=verify",
+                    cid,
+                    "psql",
+                    "-h",
+                    "127.0.0.1",
+                    "-U",
+                    "verify",
+                    "-d",
+                    "verifydb",
+                    "-tAc",
+                    "SELECT 1",
+                ],
                 capture_output=True,
                 check=False,
             )

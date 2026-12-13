@@ -47,7 +47,10 @@ CID=$(docker run -d --rm \
     postgres:16-alpine)
 
 for i in $(seq 1 30); do
-    if docker exec "$CID" pg_isready -U verify -d verifydb >/dev/null 2>&1; then
+    # Перевіряємо через TCP 127.0.0.1 і SELECT 1: під час тимчасової ініціалізації
+    # Postgres слухає лише Unix-сокет і БД verifydb ще не створена.
+    if docker exec -e PGPASSWORD=verify "$CID" \
+        psql -h 127.0.0.1 -U verify -d verifydb -tAc "SELECT 1" >/dev/null 2>&1; then
         break
     fi
     [[ "$i" -eq 30 ]] && die "Тимчасовий PostgreSQL не стартував."
