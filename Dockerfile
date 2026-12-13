@@ -45,14 +45,14 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 RUN apt-get update \
     && apt-get upgrade -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/* \
-    && groupadd --system app \
-    && useradd --system --gid app --no-create-home app
+    && groupadd --system --gid 10001 app \
+    && useradd --system --uid 10001 --gid 10001 --no-create-home app
 
 WORKDIR /app
 COPY --from=builder /opt/venv /opt/venv
 COPY app/ .
 
-USER app
+USER 10001:10001
 EXPOSE 5000
 
 HEALTHCHECK --interval=15s --timeout=3s --start-period=15s --retries=3 \
