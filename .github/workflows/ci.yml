@@ -179,8 +179,8 @@ jobs:
           jq -e '.status == "ok"' health.json
 
           curl -fsSk https://localhost:8443/health | jq -e '.status == "ok"'
-          curl -skI https://localhost:8443/ | grep -qi '^strict-transport-security'
-          curl -sI http://localhost:8080/ | grep -qi '^x-content-type-options: nosniff'
+          curl -skI https://localhost:8443/ | grep -i '^strict-transport-security' >/dev/null
+          curl -sI http://localhost:8080/ | grep -i '^x-content-type-options: nosniff' >/dev/null
 
           V1=$(curl -fsS http://localhost:8080/ | jq '.visits')
           V2=$(curl -fsS http://localhost:8080/ | jq '.visits')
@@ -196,7 +196,7 @@ jobs:
           test "$(curl -s -o /dev/null -w '%{http_code}' http://localhost:8080/metrics)" = 403
           docker compose exec -T web python -c \
             "import urllib.request; print(urllib.request.urlopen('http://127.0.0.1:5000/metrics').read().decode())" \
-            | grep -q '^http_requests_total'
+            | grep '^http_requests_total' >/dev/null
           echo "Smoke test: OK"
 
       - name: Backup, verify_backup & restore test
