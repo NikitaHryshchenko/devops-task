@@ -25,7 +25,9 @@ generate_secret() {
         pw+="$(head -c 256 /dev/urandom | LC_ALL=C tr -dc 'A-Za-z0-9!@#%^&*_+=-')"
     done
     printf '%s' "${pw:0:32}" > "$file"
-    chmod 600 "$file"
+    # 0644 потрібні, щоб non-root контейнери (web, postgres-exporter, grafana) могли читати
+    # bind-mounted файл у /run/secrets/, тоді як сама директорія ./secrets лишається 0700
+    chmod 644 "$file"
     echo "Створено секрет: $file"
 }
 

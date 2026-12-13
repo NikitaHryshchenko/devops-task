@@ -18,7 +18,7 @@ def generate_secret(path: Path, force: bool = False) -> bool:
     password = "".join(secrets.choice(ALPHABET) for _ in range(32))
     path.write_text(password, encoding="utf-8")
     if os.name != "nt":
-        os.chmod(path, 0o600)
+        os.chmod(path, 0o644)
     print(f"Створено секрет: {path}")
     return True
 
